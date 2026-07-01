@@ -335,35 +335,45 @@ class Driver:
   If the interrupt pin is triggered repeatedly without any events from the
     controller, $run will throw. This probably indicates that the interrupt pin
     is wrongly configured.
+
+  The $interrupt is a GPIO number. Passing a $gpio.Pin is deprecated; provide the
+    integer GPIO number instead.
   */
-  run interrupt/gpio.Pin:
-    interrupt.configure --input
+  // __TYPE-MIGRATION__ interrupt: gpio.Pin. Deprecated. Provide an integer instead.
+  // __TYPE-MIGRATION__ interrupt: int
+  run interrupt/any:
+    pin := interrupt is int ? (gpio.Pin interrupt --input --pull-up) : (interrupt as gpio.Pin)
+    if interrupt is not int: pin.configure --input
 
-    no-events-count := 0
-
-    while true:
-      if process-interrupts_:
-        no-events-count = 0
-      else:
-        no-events-count++
-        if no-events-count > 5:
-          throw "possibly wrong interrupt pin number"
-
-      while not transmit-fifo-full_:
-        msg := send-queue_.try-receive
-        if not msg: break
+    try:
+      no-events-count := 0
 
       while true:
-        e := catch --unwind=(: it != DEADLINE-EXCEEDED-ERROR):
-          with-timeout --ms=250:
-            interrupt.wait-for 0
-            break
-        if e:
-          device-mutex_.do:
-            // Check if the device was rebooted by reading the mode.
-            // It powers up in configuration mode.
-            if (get-mode_ device_) == MODE-CONFIGURATION_:
-              recover_ device_
+        if process-interrupts_:
+          no-events-count = 0
+        else:
+          no-events-count++
+          if no-events-count > 5:
+            throw "possibly wrong interrupt pin number"
+
+        while not transmit-fifo-full_:
+          msg := send-queue_.try-receive
+          if not msg: break
+
+        while true:
+          e := catch --unwind=(: it != DEADLINE-EXCEEDED-ERROR):
+            with-timeout --ms=250:
+              pin.wait-for 0
+              break
+          if e:
+            device-mutex_.do:
+              // Check if the device was rebooted by reading the mode.
+              // It powers up in configuration mode.
+              if (get-mode_ device_) == MODE-CONFIGURATION_:
+                recover_ device_
+    finally:
+      // Close the pin only if we created it from an integer argument.
+      if interrupt is int: pin.close
 
 
 
@@ -469,7 +479,7 @@ class Driver:
           if flags == 0: return has-events
           has-events = true
 
-          if flags & ~KNOWN-FLAGS_ != 0: throw "UNEXPECTED FLAGS: 0x$(flags.stringify 16)"
+          if flags & ~KNOWN-FLAGS_ != 0: throw "UNEXPECTED FLAGS: 0x$(flags.to-string --radix=16)"
 
           if flags & (1 << 12) != 0:
             write-u8_ device_ INT-REG_ 1 ~(1 << 4)
