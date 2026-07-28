@@ -17,14 +17,14 @@ INT := 5
 main:
   bus := spi.Bus --mosi=MOSI --miso=MISO --clock=CLOCK
 
-  device := bus.device --cs=CS --frequency=20_000_000
+  device := bus.device --cs=CS --frequency=1_000_000
 
-  driver := mcp2518fd.Driver device
-  driver.configure
+  controller := mcp2518fd.Mcp2518fd device --int=INT
+  controller.configure
 
   task::
-    driver.run INT
+    controller.run
 
   while true:
-    msg := driver.receive
+    msg := controller.receive
     print "received: $msg.id$msg.data"
