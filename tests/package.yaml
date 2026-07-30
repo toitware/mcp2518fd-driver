@@ -1,0 +1,3 @@
+dependencies:
+  mcp2518fd:
+    path: ..

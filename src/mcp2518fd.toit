@@ -9,40 +9,90 @@ import spi
 
 import .channel
 
-// CLKODIV.
-CLOCK-DIVISOR-1  ::= 0b00
-CLOCK-DIVISOR-2  ::= 0b01
-CLOCK-DIVISOR-4  ::= 0b10
-CLOCK-DIVISOR-10 ::= 0b11
-
-// SCLKDIV.
-S-CLOCK-DIVISOR-1 := 0b0
-S-CLOCK-DIVISOR-2 := 0b1
-
-// PLLEN.
-PLL-DISABLE ::= 0b0
-PLL-ENABLE-10X ::= 0b1
-
-PAYLOAD-SIZE-8  ::= 0
-PAYLOAD-SIZE-64  ::= 7
-
-/** Error thrown when an operation is attempted on a closed controller. */
-MCP2518FD-CLOSED-ERROR ::= "MCP2518FD_CLOSED"
-
-/** Error thrown when an operation requires a configured controller. */
-MCP2518FD-NOT-CONFIGURED-ERROR ::= "MCP2518FD_NOT_CONFIGURED"
-
-/** Error thrown when $Mcp2518fd.run has already been called. */
-MCP2518FD-ALREADY-RUN-ERROR ::= "MCP2518FD_ALREADY_RUN"
-
 /**
 CAN-bus message.
+
+For a remote frame, the size of $data is the requested payload length and its
+  contents are ignored. CAN FD payload sizes must be one of 0 through 8, 12,
+  16, 20, 24, 32, 48, or 64 bytes.
 */
 class Message:
   id/int
   data/ByteArray
+  extended/bool
+  fd/bool
+  brs/bool
+  rtr/bool
 
-  constructor .id .data:
+  /**
+  Constructs a CAN-bus message.
+
+  The $extended flag selects a 29-bit identifier even when $id would fit in an
+    11-bit identifier. The $fd flag selects the CAN FD frame format, and $brs
+    selects the configured data bit rate for the data phase. The $rtr flag
+    selects a Classic CAN remote frame.
+  */
+  constructor .id .data
+      --extended/bool=false
+      --fd/bool=false
+      --brs/bool=false
+      --rtr/bool=false:
+    this.extended = extended
+    this.fd = fd
+    this.brs = brs
+    this.rtr = rtr
+    validate_
+
+  snapshot_ -> Message:
+    return Message id data.copy
+        --extended=extended
+        --fd=fd
+        --brs=brs
+        --rtr=rtr
+
+  validate_:
+    max-id := extended ? 0x1fff_ffff : 0x7ff
+    if id < 0 or id > max-id:
+      throw "INVALID_ARGUMENT: CAN identifier is out of range"
+    if brs and not fd:
+      throw "INVALID_ARGUMENT: bit-rate switching requires a CAN FD frame"
+    if rtr and fd:
+      throw "INVALID_ARGUMENT: remote frames are not supported by CAN FD"
+    if fd:
+      if not is-fd-payload-size_ data.size:
+        throw "INVALID_ARGUMENT: unsupported CAN FD payload size"
+    else if data.size > 8:
+      throw "INVALID_ARGUMENT: Classic CAN payload exceeds 8 bytes"
+
+class Filter_:
+  mask/int
+  object/int
+
+  constructor .mask .object:
+
+class Configuration_:
+  bit-rate/int
+  data-bit-rate/int
+  oscillator/int
+  max-payload/int
+  clko/int?
+  internal-loopback/bool
+  nominal-bit-timing/int
+  data-bit-timing/int
+  tdc/int
+  osc/int
+
+  constructor
+      .bit-rate
+      .data-bit-rate
+      .oscillator
+      .max-payload
+      .clko
+      .internal-loopback
+      .nominal-bit-timing
+      .data-bit-timing
+      .tdc
+      .osc:
 
 /**
 Controls an MCP2518FD CAN bus controller using SPI.
@@ -58,13 +108,41 @@ class Mcp2518fd:
 
   The $int GPIO is reserved as an input with its pull-up enabled.
   The $device remains owned by the caller.
+  The $bit-rate can be a round frequency that divides neatly into the
+    controller's 20MHz system clock, such as 200kHz, 250kHz, or 500kHz.
+  The optional $data-bit-rate configures the data phase of CAN FD frames. It
+    defaults to $bit-rate.
+  The $oscillator is the crystal frequency, usually 4, 20, or 40MHz.
+  The $max-payload must be 8 or 64.
+  The $clko is the frequency on the CLKO output.
+  If $internal-loopback is set, transmitted messages are received internally
+    without requiring a CAN bus or an external acknowledgment.
   */
-  constructor device/spi.Device --int/int --send-queue-size=8 --receive-queue-size=64:
-    state_ = create-state_ device int
+  constructor device/spi.Device
+      --bit-rate/int=500_000
+      --data-bit-rate/int?=null
+      --oscillator/int=40_000_000
+      --max-payload/int=8
+      --clko/int?=null
+      --internal-loopback/bool=false
+      --send-queue-size/int=8
+      --receive-queue-size/int=64
+      --int/int:
+    if send-queue-size <= 0 or receive-queue-size <= 0:
+      throw "INVALID_ARGUMENT: queue sizes must be positive"
+    configuration := create-configuration_
+        --bit-rate=bit-rate
+        --data-bit-rate=data-bit-rate
+        --oscillator=oscillator
+        --max-payload=max-payload
+        --clko=clko
+        --internal-loopback=internal-loopback
+    state_ = create-state_ device int configuration
         --send-queue-size=send-queue-size
         --receive-queue-size=receive-queue-size
     succeeded := false
     try:
+      state_.initialize_
       state ::= state_
       // Keep the finalizer independent of this so it can become unreachable.
       add-finalizer this:: state.close
@@ -73,10 +151,12 @@ class Mcp2518fd:
       if not succeeded: state_.close
 
   /**
-  Stops $run and releases the interrupt GPIO.
+  Stops $run, shuts down the controller, and releases the interrupt GPIO.
 
-  If $run is active in another task, waits for it to return. Does not close the
-    SPI device. It is safe to call this method more than once.
+  If $run is active in another task, waits for it to return. Pending
+    transmissions are aborted, interrupts are disabled, and the controller is
+    left in Configuration mode. This method does not close the SPI device. It
+    is safe to call it more than once.
   */
   close -> none:
     critical-do --no-respect-deadline:
@@ -86,40 +166,20 @@ class Mcp2518fd:
   /**
   Processes controller interrupts until $close is called.
 
-  The controller must first be configured with $configure. This method must be
-    called exactly once and blocks for the lifetime of the controller. Callers
-    normally invoke it in a task they own so errors can be handled there.
+  This method must be called exactly once and blocks for the lifetime of the
+    controller. Callers normally invoke it in a task they own so errors can be
+    handled there.
   */
   run -> none:
     state_.run
 
   /**
-  Configures the controller for the CAN bus.
-
-  $bit-rate can be a round frequency that divides neatly into the controller's
-    20MHz system clock, such as 200kHz, 250kHz, or 500kHz.
-  $oscillator specifies the crystal frequency, usually 4, 20, or 40MHz.
-  $clko specifies the frequency on the CLKO output.
-  If $internal-loopback is set, transmitted messages are received internally
-    without requiring a CAN bus or an external acknowledgment.
-  */
-  configure
-      --bit-rate=500_000
-      --oscillator=40_000_000
-      --max-payload=PAYLOAD-SIZE-8
-      --clko=null
-      --internal-loopback/bool=false:
-    state_.configure
-        --bit-rate=bit-rate
-        --oscillator=oscillator
-        --max-payload=max-payload
-        --clko=clko
-        --internal-loopback=internal-loopback
-
-  /**
   Configures and enables a filter.
 
-  The $index is zero-based.
+  The $index is zero-based and must be from 0 through 31. The $mask and
+    $object values use the controller's native filter register layout. The
+    first call replaces the temporary accept-all filter installed by the
+    constructor.
   */
   add-filter index/int mask/int object/int -> none:
     state_.add-filter index mask object
@@ -158,8 +218,15 @@ class Mcp2518fd:
     return state_.num-system-errors
 
 class Mcp2518fdState_:
+  static CLOSED-ERROR_      ::= "MCP2518FD_CLOSED"
+  static ALREADY-RUN-ERROR_ ::= "MCP2518FD_ALREADY_RUN"
+
+  static PAYLOAD-SIZE-8_  ::= 0
+  static PAYLOAD-SIZE-64_ ::= 7
+
   static CON-REG_       ::= 0x000
   static NBTCFG-REG_    ::= 0x004
+  static DBTCFG-REG_    ::= 0x008
   static TDC-REG_       ::= 0x00C
   static INT-REG_       ::= 0x01C
   static RAM-START-REG_ ::= 0x400  // Inclusive.
@@ -179,16 +246,16 @@ class Mcp2518fdState_:
   static MODE-RESTRICTED-OPERATION_ ::= 0b111
 
   static FIFO-RX-CON0_  ::= 0b0000_1001  // Enable TFNRFNIE and RXOVIE.
-  static FIFO-TX-CON0_  ::= 0b1001_0000  // Set TX marker and enable TXATIE.
+  static FIFO-TX-CON0_  ::= 0b1000_0000  // Configure the FIFO for transmission.
   static FIFO-NOT-FULL_ ::= 0b1
 
   static RECEIVE-FIFO-INDEX_ ::= 1
   static TRANSMIT-FIFO-INDEX_ ::= 2
 
-  static RETRY-DISABLED_  ::= 0b00
-  static RETRY-UNLIMITED_ ::= 0b10
-
-  static FRAME-FLAG-EXT_ ::= 0b1_0000
+  static FRAME-FLAG-EXT_ ::= 1 << 4
+  static FRAME-FLAG-RTR_ ::= 1 << 5
+  static FRAME-FLAG-BRS_ ::= 1 << 6
+  static FRAME-FLAG-FD_  ::= 1 << 7
 
   static SPI-READ-COMMAND_  ::= 0b0011 << 12
   static SPI-WRITE-COMMAND_ ::= 0b0010 << 12
@@ -202,7 +269,7 @@ class Mcp2518fdState_:
   close-finished_/monitor.Latch ::= monitor.Latch
   run-task_/Task? := null
   run-started_/bool := false
-  configured_/bool := false
+  initialized_/bool := false
   closed_/bool := false
 
   /// Accumulated number of messages that were dropped, due to queue overflow.
@@ -218,15 +285,15 @@ class Mcp2518fdState_:
 
   send-queue_/Channel_
   receive-queue_/Channel_
+  configuration_/Configuration_
+  filters_/List ::= List 32
+  has-explicit-filters_/bool := false
 
   transmit-fifo-full_ := false
-  bit-rate_/int := 0
-  oscillator_/int := 0
-  max-payload_/int := PAYLOAD-SIZE-8
-  clko_/int? := 0
-  internal-loopback_/bool := false
 
-  constructor .device_ .interrupt_ --send-queue-size=8 --receive-queue-size=64:
+  constructor .device_ .interrupt_ .configuration_
+      --send-queue-size=8
+      --receive-queue-size=64:
     send-queue_ = Channel_ send-queue-size
     receive-queue_ = Channel_ receive-queue-size
 
@@ -247,80 +314,35 @@ class Mcp2518fdState_:
       return
 
     try:
-      send-queue_.close MCP2518FD-CLOSED-ERROR
-      receive-queue_.close MCP2518FD-CLOSED-ERROR
+      send-queue_.close CLOSED-ERROR_
+      receive-queue_.close CLOSED-ERROR_
 
       // $run belongs to the caller, so do not cancel it. It polls the closed
       // flag and will return without further SPI access.
       if running-task and running-task != Task.current:
         run-finished_.get
-      interrupt_.close
+      if initialized_:
+        device-mutex_.do: shutdown_ device_
     finally:
-      close-finished_.set null
+      try:
+        interrupt_.close
+      finally:
+        close-finished_.set null
 
   check-open_:
-    if closed_: throw MCP2518FD-CLOSED-ERROR
+    if closed_: throw CLOSED-ERROR_
 
-  check-configured_:
-    check-open_
-    if not configured_: throw MCP2518FD-NOT-CONFIGURED-ERROR
-
-  /**
-  Configures the driver for the CAN bus.
-
-  $bit-rate can be "round numbers" that divide neatly into a 20MHz clock,
-    like 200kHz, 250kHz, 500kHz.
-  $oscillator specifies the speed of the crystal feeding into the chip, usually
-    4, 20, or 40MHz.
-  $clko specifies the frequency on the CLKO output.  We support 10 and 20MHz.
-    For a 4 or 40MHz crystal we also support 4 or 40MHz clko.
-    For a 2 or 20MHz crystal we also support 2 or 5MHz clko.
-    Default is an unspecified CLKO speed that depends on the oscillator input.
-  If $internal-loopback is set, messages are routed internally from the
-    transmit FIFO to the receive FIFO.
-  */
-  configure
-      --bit-rate=500_000
-      --oscillator=40_000_000
-      --max-payload=PAYLOAD-SIZE-8
-      --clko=null
-      --internal-loopback/bool=false:
-    device-mutex_.do:
-      check-open_
-      if run-started_: throw MCP2518FD-ALREADY-RUN-ERROR
-      configured_ = false
-      configure_ device_
-        --bit-rate=bit-rate
-        --oscillator=oscillator
-        --max-payload=max-payload
-        --clko=clko
-        --internal-loopback=internal-loopback
-      configured_ = true
+  initialize_:
+    configure_ device_
+    initialized_ = true
 
   recover_ device/spi.Device:
     num-system-errors++
     configure_ device
-      --bit-rate=bit-rate_
-      --oscillator=oscillator_
-      --max-payload=max-payload_
-      --clko=clko_
-      --internal-loopback=internal-loopback_
 
-  configure_
-      device/spi.Device
-      --bit-rate/int
-      --oscillator/int
-      --max-payload/int
-      --clko/int?
-      --internal-loopback/bool:
+  configure_ device/spi.Device:
     reset_ device
     transmit-fifo-full_ = false
-
-    bit-rate_ = bit-rate
-    oscillator_ = oscillator
-    max-payload_ = max-payload
-    clko_ = clko
-    internal-loopback_ = internal-loopback
 
     // Enable ECC before the first RAM access so every initialized word gets
     // valid parity bits.
@@ -341,15 +363,8 @@ class Mcp2518fdState_:
     con0 := 0b0110_0000
     write-u8_ device CON-REG_ 0 con0
 
-    // Configure TDC.
-    tdc := 1 << 25 // Enable Edge Filtering during Bus Integration state bit.
-    tdc |= 1 << 17 // Auto TDC.
-    TCDO ::= 0 & 0x7F
-    tdc |= TCDO << 8
-    write-u32_ device TDC-REG_ tdc
-
-    // Enable RTXAT to limit retransmissions, using TXAT.
-    con2 := 0x01
+    // Keep RTXAT clear so ISO-compliant unlimited retransmission is used.
+    con2 := 0
     write-u8_ device CON-REG_ 2 con2
 
     // Configure RX FIFO.
@@ -358,137 +373,24 @@ class Mcp2518fdState_:
     // Configure TX FIFO.
     configure-fifo_ device TRANSMIT-FIFO-INDEX_ --tx
 
-    // Add accept-all filter.
-    add-filter_ device 0 0 0
+    configure-filters_ device
 
     // Enable RX and TX interrupts.
     int2 := 0b11
     write-u8_ device INT-REG_ 2 int2
-    // Enable TXATIE and SERRIE.
-    int3 := 0b10100
+    // Enable receive overflow and all errors exposed by the counters.
+    int3 := 0b1011_1000
     write-u8_ device INT-REG_ 3 int3
 
-    // Signal propagation from left to right:
-    //                                         /--Optional divide by 2----SYSCLK----divide-by-BRP----time quantum
-    //   Oscillator input----Optional PLL 10x--
-    //                                         \--Divide by 1,2,4, or 10----CLKO
+    write-u32_ device NBTCFG-REG_ configuration_.nominal-bit-timing
+    write-u32_ device DBTCFG-REG_ configuration_.data-bit-timing
+    write-u32_ device TDC-REG_ configuration_.tdc
+    write-u8_ device OSC-REG_ 0 configuration_.osc
+    wait-for-clock_ device
 
-    // This SYS_CLOCK speed is possible from all popular oscillator inputs, and
-    // is high enough to give us some good resolution when determining timing.
-    SYS-CLOCK := 20_000_000
-
-    // Find register values to get the SYS_CLOCK we want from the oscillator
-    // input.
-    s-clock-divide/int := ?  // SCLKDIV register.
-    pll-control/int := ?     // PLLEN register.
-    if oscillator == SYS-CLOCK * 2:
-      pll-control = PLL-DISABLE
-      s-clock-divide = S-CLOCK-DIVISOR-2
-    else if oscillator == SYS-CLOCK:
-      pll-control = PLL-DISABLE
-      s-clock-divide = S-CLOCK-DIVISOR-1
-    else if oscillator * 20 == SYS-CLOCK:
-      pll-control = PLL-ENABLE-10X
-      s-clock-divide = S-CLOCK-DIVISOR-2
-    else if oscillator * 10 == SYS-CLOCK:
-      pll-control = PLL-ENABLE-10X
-      s-clock-divide = S-CLOCK-DIVISOR-1
-    else:
-      throw "Unsupported oscillator input"
-
-    // Now that we know how we got our SYS_CLOCK we also have the input to the
-    // CLKO divider.
-    clko-input/int := pll-control == PLL-ENABLE-10X
-      ? oscillator * 10
-      : oscillator
-
-    // Set the CLKO divider to give the requested CLKO output.
-    clock-divide/int := ?  // CLKODIV register.
-    if clko == null:
-      clock-divide = CLOCK-DIVISOR-10
-    else if clko == clko-input:
-      clock-divide = CLOCK-DIVISOR-1
-    else if clko * 2 == clko-input:
-      clock-divide = CLOCK-DIVISOR-2
-    else if clko * 4 == clko-input:
-      clock-divide = CLOCK-DIVISOR-4
-    else if clko * 10 == clko-input:
-      clock-divide = CLOCK-DIVISOR-10
-    else:
-      // In a future driver improvement we might be able to pick a different
-      // SYS_CLOCK speed to unlock different CLKO speeds if necessary.
-      throw "Unsupported clko clko_input=$clko-input, clko=$clko"
-
-    // Choose as low as possible BRP divider to give us maximum resolution of
-    // the time quantum that we use to specify timings.
-
-    // Could perhaps go to 320 with 80% sample point - but can the hardware
-    // then still auto-adjust to cover over small clock differences?
-    MAX-TQ-PER-CYCLE := 256
-
-    brp/int := 1
-    // Normally does zero iterations of this loop.
-    while SYS-CLOCK / (brp * bit-rate_) > MAX-TQ-PER-CYCLE: brp *= 2
-    SCALED-CLOCK := SYS-CLOCK / brp
-
-    // SYNC takes 1 tick of the clock (time quantum, TQ).
-    // TSEG1 ticks then pass before the value is sampled from the data lines.
-    // TSEG2 ticks then pass before the next SYNC.
-    // The clock period is thus (1 + TSEG1 + TSEG2)
-    // Data rate is SYSCLK / (1 + TSEG1 + TSEG2).
-    // See "MCP25xxFD Family Reference Manual" page 16.
-
-    // For example for a SYSCLK of 20MHz, select TSEG1=31, TSEG2=8,
-    // Data rate is 20M / (1 + 31 + 8) = 500kHz
-
-    // TSEG1 and TSEG2 should be picked so the sample point is at 80% of the
-    // clock period, or measured from the live bus.  For now we go with 80%.
-
-    // The following algorithm should support all popular bit rates, including
-    // 62.5kHz, 125kHz, 250kHz, 500kHz, and 1MHz.
-
-    // Popular bit rates and crystals will result in a precise number of time
-    // quanta per cycle.
-    if SCALED-CLOCK % bit-rate_ != 0:
-      // If the division is not accurate we cannot exactly hit that
-      // bit rate.  If someone wants an inexact bit rate like 333kHz
-      // we could soften this requirement.  We may also be able to
-      // do this with non-power-of-two BRP values.
-      throw "Unsupported data rate: $bit-rate ($SCALED-CLOCK)"
-    tq-per-cycle := SCALED-CLOCK / bit-rate_
-    tseg1-plus-tseg2 := tq-per-cycle - 1  // SYNC always takes one time quantum.
-    tseg1/int := (0.8 * tseg1-plus-tseg2).to-int  // Sample point 80% through the clock cycle.
-    tseg2/int := tseg1-plus-tseg2 - tseg1
-
-    if (not 1 <= brp <= 256) or (not 1 <= tseg1 <= 256) or (not 1 <= tseg2 <= 128):
-      throw "Unsupported data rate: $bit-rate"
-
-    // SJW is the jump distance - how fast it maximally adjusts to
-    // automatically track the actual speed on the wire.  The manual recommends
-    // setting this as high as possible, to quickly resynchronize, and examples
-    // tend to set it equal to tseg2.
-    sjw/int := tseg2
-
-    // Configure nominal bit rate (the bit rate used for the arbitration phase.
-    // Currently we don't support switching to a higher bit rate for the data
-    // phase - this is a CAN FD features.
-    // The checks above should ensure that the following values are in the 8-bit
-    // range or 7-bit range as required.
-    nbtcfg := brp - 1
-    nbtcfg <<= 8
-    nbtcfg |= tseg1 - 1
-    nbtcfg <<= 8
-    nbtcfg |= tseg2 - 1
-    nbtcfg <<= 8
-    nbtcfg |= sjw - 1
-    write-u32_ device NBTCFG-REG_ nbtcfg
-
-    osc0 := (clock-divide << 5)
-          + (s-clock-divide << 4)
-          + (pll-control)
-    write-u8_ device OSC-REG_ 0 osc0
-
-    mode := internal-loopback ? MODE-INTERNAL-LOOPBACK_ : MODE-NORMAL-CAN_
+    mode := configuration_.internal-loopback
+        ? MODE-INTERNAL-LOOPBACK_
+        : MODE-NORMAL_
     enter-mode_ device mode
 
   /**
@@ -497,22 +399,44 @@ class Mcp2518fdState_:
   Index is 0-based.
   */
   add-filter index/int mask/int obj/int:
-    device-mutex_.do:
-      check-configured_
-      add-filter_ device_ index mask obj
+    if index < 0 or index >= filters_.size:
+      throw "INVALID_ARGUMENT: filter index is out of range"
+    if mask < 0 or mask > int.MAX-U32 or obj < 0 or obj > int.MAX-U32:
+      throw "INVALID_ARGUMENT: filter values must fit in 32 bits"
 
-  add-filter_ device/spi.Device index/int mask/int obj/int:
+    device-mutex_.do:
+      check-open_
+      if not has-explicit-filters_:
+        has-explicit-filters_ = true
+        if index != 0: disable-filter_ device_ 0
+      filters_[index] = Filter_ mask obj
+      write-filter_ device_ index mask obj
+
+  configure-filters_ device/spi.Device:
+    if not has-explicit-filters_:
+      write-filter_ device 0 0 0
+      return
+    filters_.size.repeat:
+      filter := filters_[it]
+      if filter:
+        write-filter_ device it filter.mask filter.object
+
+  disable-filter_ device/spi.Device index/int:
+    write-u8_ device (filter-con-reg_ index) 0 0
+
+  write-filter_ device/spi.Device index/int mask/int obj/int:
+    disable-filter_ device index
     write-u32_ device (filter-mask-reg_ index) mask
     write-u32_ device (filter-obj-reg_ index) obj
-    flt-con0 := 1 << 7 // Filter is enabled
+    flt-con0 := 1 << 7  // Filter is enabled.
     // Add messages to receive FIFO.
     flt-con0 |= RECEIVE-FIFO-INDEX_
     write-u8_ device (filter-con-reg_ index) 0 flt-con0
 
   run:
     device-mutex_.do:
-      check-configured_
-      if run-started_: throw MCP2518FD-ALREADY-RUN-ERROR
+      check-open_
+      if run-started_: throw ALREADY-RUN-ERROR_
       run-started_ = true
       run-task_ = Task.current
 
@@ -563,9 +487,13 @@ class Mcp2518fdState_:
         send_ device_ msg
 
   send msg/Message:
+    msg = msg.snapshot_
+    if msg.data.size > configuration_.max-payload:
+      throw "INVALID_ARGUMENT: message exceeds the configured FIFO payload size"
+
     enqueue := false
     device-mutex_.do:
-      check-configured_
+      check-open_
       if transmit-fifo-full_:
         enqueue = true
       else:
@@ -573,7 +501,7 @@ class Mcp2518fdState_:
     if enqueue: send-queue_.send msg
 
   receive -> Message:
-    device-mutex_.do: check-configured_
+    device-mutex_.do: check-open_
     return receive-queue_.receive
 
   send_ device/spi.Device msg/Message:
@@ -581,27 +509,28 @@ class Mcp2518fdState_:
     reg := RAM-START-REG_ + ram-offset
 
     id := msg.id
-    extended-id := id >= 2048
-
-    if extended-id: id = (id >> 18 & 0x7FF) | ((id & 0x3FFFF) << 11)
+    if msg.extended:
+      id = (id >> 18 & 0x7ff) | ((id & 0x3_ffff) << 11)
 
     data := msg.data
-    //--- Write DLC field, FDF, BRS, RTR, IDE bits
-    flags := data.size
-    if extended-id: flags |= FRAME-FLAG-EXT_
-    //flags |= 1 << 5
+    flags := length-to-dlc_ data.size
+    if msg.extended: flags |= FRAME-FLAG-EXT_
+    if msg.rtr: flags |= FRAME-FLAG-RTR_
+    if msg.brs: flags |= FRAME-FLAG-BRS_
+    if msg.fd: flags |= FRAME-FLAG-FD_
 
     // Write word-aligned.
-    words ::= (data.size + 3) / 4
+    words ::= msg.rtr ? 0 : (data.size + 3) / 4
 
     io.BIG-ENDIAN.put-uint16 buffer_ 0 reg | SPI-WRITE-COMMAND_
     io.LITTLE-ENDIAN.put-uint32 buffer_ 2 id
     io.LITTLE-ENDIAN.put-uint32 buffer_ 6 flags
-    buffer_.replace 10 data
+    if not msg.rtr: buffer_.replace 10 data
 
     // 0-pad to aligned end.
     aligned-end := 10 + 4 * words
-    buffer_.fill --from=10 + data.size --to=aligned-end 0
+    if not msg.rtr:
+      buffer_.fill --from=10 + data.size --to=aligned-end 0
 
     device.transfer buffer_ --to=aligned-end
 
@@ -623,30 +552,34 @@ class Mcp2518fdState_:
 
     io.BIG-ENDIAN.put-uint16 buffer_ 0 reg | SPI-READ-COMMAND_
 
-    max-size := payload-size-length_ max-payload_
-    device.transfer buffer_ --read --to=10 + max-size
+    device.transfer buffer_ --read --to=10 + configuration_.max-payload
 
     // Decode data in buffer.
     id := io.LITTLE-ENDIAN.uint32 buffer_ 2
     flags := io.LITTLE-ENDIAN.uint32 buffer_ 6
-    if flags & FRAME-FLAG-EXT_ != 0:
+    extended := flags & FRAME-FLAG-EXT_ != 0
+    fd := flags & FRAME-FLAG-FD_ != 0
+    brs := flags & FRAME-FLAG-BRS_ != 0
+    rtr := flags & FRAME-FLAG-RTR_ != 0
+    if extended:
       id = (id >> 11) | ((id & 0x7FF) << 18)
 
-    length := flags & 0xF
-    data := buffer_.copy 10 10 + length
+    length := dlc-to-length_ (flags & 0xf) fd
+    if length > configuration_.max-payload:
+      length = configuration_.max-payload
+    data := rtr ? ByteArray length : buffer_.copy 10 10 + length
 
     // Buffer is free, increment FIFO.
     rec-con1 := 0b1
     write-u8_ device_ (fifocon-reg_ RECEIVE-FIFO-INDEX_) 1 rec-con1
 
     msg := Message id data
+        --extended=extended
+        --fd=fd
+        --brs=brs
+        --rtr=rtr
     if not receive-queue_.try-send msg:
       num-dropped-messages++
-
-  payload-size-length_ payload-size/int:
-    if payload-size == PAYLOAD-SIZE-8: return 8
-    if payload-size == PAYLOAD-SIZE-64: return 64
-    throw "UNKNOWN PAYLOAD SIZE"
 
   process-interrupts_ -> bool:
     has-events := false
@@ -708,16 +641,19 @@ class Mcp2518fdState_:
       // Sleep for a short while to not starve.
       sleep --ms=2
 
-  // Configures a FIFO buffer..
+  // Configures a FIFO buffer.
   // Index is 1-based.
   configure-fifo_ device/spi.Device index/int --size/int=1 --tx=false --priority/int=0:
     if tx:
-      // Set priority and retry policy.
-      con2 := (RETRY-DISABLED_ << 5) | priority
+      // Set priority. CiCON.RTXAT is clear, so retries are unlimited.
+      con2 := priority
       write-u8_ device (fifocon-reg_ index) 2 con2
 
     // Set payload and size.
-    con3 := (max-payload_ << 5) | (size - 1)
+    payload-size := configuration_.max-payload == 8
+        ? PAYLOAD-SIZE-8_
+        : PAYLOAD-SIZE-64_
+    con3 := (payload-size << 5) | (size - 1)
     write-u8_ device (fifocon-reg_ index) 3 con3
 
     con0 := tx ? FIFO-TX-CON0_ : FIFO-RX-CON0_
@@ -734,6 +670,32 @@ class Mcp2518fdState_:
   get-mode_ device/spi.Device -> int:
     val := read-u8_ device CON-REG_ 2
     return val >> 5
+
+  wait-for-clock_ device/spi.Device:
+    expected-s-clock-divide := (configuration_.osc >> 4) & 1
+    pll-enabled := configuration_.osc & 1
+    with-timeout --ms=100:
+      while true:
+        status := read-u8_ device OSC-REG_ 1
+        oscillator-ready := status & (1 << 2) != 0
+        pll-ready := pll-enabled == 0 or status & 1 != 0
+        s-clock-ready := (status >> 4) & 1 == expected-s-clock-divide
+        if oscillator-ready and pll-ready and s-clock-ready: break
+        sleep --ms=1
+
+  shutdown_ device/spi.Device:
+    // Prevent any new assertion of the interrupt pin.
+    write-u8_ device INT-REG_ 2 0
+    write-u8_ device INT-REG_ 3 0
+
+    // Abort every pending transmit FIFO before requesting Configuration mode.
+    con3 := read-u8_ device CON-REG_ 3
+    write-u8_ device CON-REG_ 3 (con3 | (1 << 3))
+    with-timeout --ms=100:
+      while (read-u8_ device CON-REG_ 3) & (1 << 3) != 0:
+        sleep --ms=1
+
+    enter-mode_ device MODE-CONFIGURATION_
 
   test-memory_ device/spi.Device:
     for i := 1; i <= int.MAX-U32; i <<= 1:
@@ -804,7 +766,7 @@ class Mcp2518fdState_:
     return 0x064 + 12 * (index - 1)
 
   static filter-con-reg_ index:
-    return 0x1D0 + 8 * index
+    return 0x1D0 + index
 
   static filter-obj-reg_ index:
     return 0x1F0 + 8 * index
@@ -812,16 +774,147 @@ class Mcp2518fdState_:
   static filter-mask-reg_ index:
     return 0x1F4 + 8 * index
 
+create-configuration_
+    --bit-rate/int
+    --data-bit-rate/int?
+    --oscillator/int
+    --max-payload/int
+    --clko/int?
+    --internal-loopback/bool
+    -> Configuration_:
+  if max-payload != 8 and max-payload != 64:
+    throw "INVALID_ARGUMENT: max payload must be 8 or 64"
+
+  data-rate/int := bit-rate
+  if data-bit-rate: data-rate = data-bit-rate
+
+  nominal-bit-timing := bit-timing_
+      bit-rate
+      --min-tseg1=2
+      --max-tseg1=256
+      --max-tseg2=128
+  data-bit-timing := bit-timing_
+      data-rate
+      --min-tseg1=1
+      --max-tseg1=32
+      --max-tseg2=16
+
+  s-clock-divide/int := ?
+  pll-control/int := ?
+  clko-input/int := ?
+  if oscillator == 40_000_000:
+    pll-control = 0
+    s-clock-divide = 1
+    clko-input = oscillator
+  else if oscillator == 20_000_000:
+    pll-control = 0
+    s-clock-divide = 0
+    clko-input = oscillator
+  else if oscillator == 4_000_000:
+    pll-control = 1
+    s-clock-divide = 1
+    clko-input = oscillator * 10
+  else if oscillator == 2_000_000:
+    pll-control = 1
+    s-clock-divide = 0
+    clko-input = oscillator * 10
+  else:
+    throw "INVALID_ARGUMENT: unsupported oscillator input"
+
+  clock-divide/int := ?
+  if not clko:
+    clock-divide = 0b11
+  else if clko == clko-input:
+    clock-divide = 0b00
+  else if clko * 2 == clko-input:
+    clock-divide = 0b01
+  else if clko * 4 == clko-input:
+    clock-divide = 0b10
+  else if clko * 10 == clko-input:
+    clock-divide = 0b11
+  else:
+    throw "INVALID_ARGUMENT: unsupported CLKO frequency"
+
+  data-tseg1 := ((data-bit-timing >> 16) & 0x1f) + 1
+  // Enable edge filtering and automatic transmitter delay compensation.
+  tdc := (1 << 26) | (2 << 16) | (data-tseg1 << 8)
+  osc := (clock-divide << 5) | (s-clock-divide << 4) | pll-control
+
+  return Configuration_
+      bit-rate
+      data-rate
+      oscillator
+      max-payload
+      clko
+      internal-loopback
+      nominal-bit-timing
+      data-bit-timing
+      tdc
+      osc
+
+bit-timing_
+    bit-rate/int
+    --min-tseg1/int
+    --max-tseg1/int
+    --max-tseg2/int
+    -> int:
+  if bit-rate <= 0:
+    throw "INVALID_ARGUMENT: bit rate must be positive"
+
+  sys-clock ::= 20_000_000
+  for brp := 1; brp <= 256; brp++:
+    denominator := brp * bit-rate
+    if sys-clock % denominator == 0:
+      tq-per-cycle := sys-clock / denominator
+      tseg1-plus-tseg2 := tq-per-cycle - 1
+      tseg1 := (4 * tseg1-plus-tseg2) / 5
+      tseg2 := tseg1-plus-tseg2 - tseg1
+      if min-tseg1 <= tseg1 <= max-tseg1 and 1 <= tseg2 <= max-tseg2:
+        sjw := tseg2
+        return ((brp - 1) << 24)
+            | ((tseg1 - 1) << 16)
+            | ((tseg2 - 1) << 8)
+            | (sjw - 1)
+
+  throw "INVALID_ARGUMENT: unsupported bit rate $bit-rate"
+
+is-fd-payload-size_ size/int -> bool:
+  return size <= 8
+      or size == 12
+      or size == 16
+      or size == 20
+      or size == 24
+      or size == 32
+      or size == 48
+      or size == 64
+
+length-to-dlc_ length/int -> int:
+  if length <= 8: return length
+  if length == 12: return 9
+  if length == 16: return 10
+  if length == 20: return 11
+  if length == 24: return 12
+  if length == 32: return 13
+  if length == 48: return 14
+  if length == 64: return 15
+  throw "INVALID_ARGUMENT: unsupported CAN FD payload size"
+
+dlc-to-length_ dlc/int fd/bool -> int:
+  if dlc <= 8: return dlc
+  if not fd: return 8
+  return [12, 16, 20, 24, 32, 48, 64][dlc - 9]
+
 create-state_
     device/spi.Device
     interrupt/int
+    configuration/Configuration_
     --send-queue-size/int
     --receive-queue-size/int
     -> Mcp2518fdState_:
   pin := gpio.Pin interrupt --input --pull-up
   succeeded := false
   try:
-    state := Mcp2518fdState_ device pin
+    state := Mcp2518fdState_ device pin configuration
         --send-queue-size=send-queue-size
         --receive-queue-size=receive-queue-size
     succeeded = true

@@ -20,10 +20,8 @@ main:
   device := bus.device --cs=CS --frequency=1_000_000
 
   controller := mcp2518fd.Mcp2518fd device --int=INT
-  controller.configure
 
-  task::
-    controller.run
+  task:: controller.run
 
   while true:
     msg := controller.receive
