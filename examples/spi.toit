@@ -2,31 +2,27 @@
 // Use of this source code is governed by a MIT-style license that can be found
 // in the LICENSE file.
 
-import gpio
 import binary
 import spi
 
 import mcp2518fd
 
-MOSI := gpio.Pin 12
-MISO := gpio.Pin 13
-CLOCK := gpio.Pin 14
-CS := gpio.Pin 15
+MOSI := 12
+MISO := 13
+CLOCK := 14
+CS := 15
 
-INT := gpio.Pin 5 --pull-up
+INT := 5
 
 main:
   bus := spi.Bus --mosi=MOSI --miso=MISO --clock=CLOCK
 
-  device := bus.device --cs=CS --frequency=20_000_000
+  device := bus.device --cs=CS --frequency=1_000_000
 
-  driver := mcp2518fd.Driver device
-  driver.configure
+  controller := mcp2518fd.Mcp2518fd device --int=INT
 
-  task::
-    INT.configure --input
-    driver.run INT
+  task:: controller.run
 
   while true:
-    msg := driver.receive
+    msg := controller.receive
     print "received: $msg.id$msg.data"

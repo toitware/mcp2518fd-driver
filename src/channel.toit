@@ -23,14 +23,17 @@ monitor Channel_:
     them is woken up and receives the $value.
   */
   send value:
+    if closed_: throw close-error_
     n := 0
     await:
       n = (p_ + 1) % buffer_.size
-      n != c_
+      closed_ or n != c_
+    if closed_: throw close-error_
     buffer_[p_] = value
     p_ = n
 
   try-send value -> bool:
+    if closed_: return false
     n := (p_ + 1) % buffer_.size
     if n == c_: return false
     buffer_[p_] = value
@@ -46,7 +49,8 @@ monitor Channel_:
   The order in which waiting tasks are unblocked is unspecified.
   */
   receive:
-    await: c_ != p_
+    await: closed_ or c_ != p_
+    if closed_: throw close-error_
     value := buffer_[c_]
     c_ = (c_ + 1) % buffer_.size
     return value
@@ -57,6 +61,13 @@ monitor Channel_:
     c_ = (c_ + 1) % buffer_.size
     return value
 
+  close error:
+    if closed_: return
+    closed_ = true
+    close-error_ = error
+
   buffer_ := ?
   c_ := 0
   p_ := 0
+  closed_ := false
+  close-error_ := null
