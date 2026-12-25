@@ -481,10 +481,14 @@ class Mcp2518fdState_:
   drain-send-queue_:
     device-mutex_.do:
       if closed_: return
-      while not transmit-fifo-full_:
-        msg := send-queue_.try-receive
-        if not msg: break
-        send_ device_ msg
+      send-queued-messages_
+
+  // Must be called with the $device-mutex_ locked.
+  send-queued-messages_:
+    while not transmit-fifo-full_:
+      msg := send-queue_.try-receive
+      if not msg: break
+      send_ device_ msg
 
   send msg/Message:
     msg = msg.snapshot_
@@ -494,11 +498,15 @@ class Mcp2518fdState_:
     enqueue := false
     device-mutex_.do:
       check-open_
-      if transmit-fifo-full_:
+      // Messages must not overtake the ones that are already waiting.
+      if transmit-fifo-full_ or not send-queue_.is-empty:
         enqueue = true
       else:
         send_ device_ msg
-    if enqueue: send-queue_.send msg
+    if enqueue:
+      send-queue_.send msg
+      // The FIFO might have become empty while this task waited for the queue.
+      if not transmit-fifo-full_: drain-send-queue_
 
   receive -> Message:
     device-mutex_.do: check-open_
@@ -613,6 +621,9 @@ class Mcp2518fdState_:
             // Transmit complete, disable not-full interrupt.
             tra-con0 := FIFO-TX-CON0_
             write-u8_ device_ (fifocon-reg_ TRANSMIT-FIFO-INDEX_) 0 tra-con0
+            // If the bus is busy, then there might always be another interrupt.
+            // Don't wait until all of them are handled.
+            send-queued-messages_
 
           // MODIF
           if flags & (1 << 3) != 0:

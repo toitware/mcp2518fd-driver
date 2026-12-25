@@ -61,6 +61,9 @@ monitor Channel_:
     c_ = (c_ + 1) % buffer_.size
     return value
 
+  is-empty -> bool:
+    return c_ == p_
+
   close error:
     if closed_: return
     closed_ = true
